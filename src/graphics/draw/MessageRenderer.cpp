@@ -1,51 +1,47 @@
-/*
-BaseUI
-
-Developed and Maintained By:
-- Ronald Garcia (HarukiToreda) – Lead development and implementation.
-- JasonP (Xaositek)  – Screen layout and icon design, UI improvements and testing.
-- TonyG (Tropho) – Project management, structural planning, and testing
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program.  If not, see <http://www.gnu.org/licenses/>.
-
-*/
-
 #include "configuration.h"
 #if HAS_SCREEN
 #include "MessageRenderer.h"
 
 // Core includes
+#include "MessageStore.h"
 #include "NodeDB.h"
+#include "UIRenderer.h"
 #include "configuration.h"
 #include "gps/RTC.h"
+#include "graphics/Screen.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
+#include "graphics/TimeFormatters.h"
 #include "graphics/emotes.h"
 #include "main.h"
 #include "meshUtils.h"
-
-// Additional includes for UI rendering
-#include "UIRenderer.h"
-#include "graphics/TimeFormatters.h"
-
-// Additional includes for dependencies
 #include <string>
 #include <vector>
+
+// Exception support varies by platform; avoid try/catch when disabled
+#if defined(__EXCEPTIONS)
+#define MR_HAS_EXCEPTIONS 1
+#else
+#define MR_HAS_EXCEPTIONS 0
+#endif
+
+template <typename T> static inline void reserve_best_effort(std::vector<T> &v, size_t n)
+{
+#if MR_HAS_EXCEPTIONS
+    try {
+        v.reserve(n);
+    } catch (...) {
+        // ignore failures
+    }
+#else
+    (void)n; // skip reserving to avoid abort on OOM with -fno-exceptions
+#endif
+}
 
 // External declarations
 extern bool hasUnreadMessage;
 extern meshtastic_DeviceState devicestate;
+extern graphics::Screen *screen;
 
 using graphics::Emote;
 using graphics::emotes;
@@ -56,23 +52,386 @@ namespace graphics
 namespace MessageRenderer
 {
 
-// Simple cache based on text hash
-static size_t cachedKey = 0;
+// Forward declarations
+static std::string normalizeEmoji(const std::string &s);
+
+// Cache normalized emoji labels to avoid repeated allocations
+static std::vector<std::string> cachedNormalizedEmoteLabels;
+static bool emoteLabelsCached = false;
+
+static void ensureEmoteLabelsNormalized()
+{
+    if (!emoteLabelsCached) {
+        cachedNormalizedEmoteLabels.clear();
+        cachedNormalizedEmoteLabels.reserve(numEmotes);
+        for (int i = 0; i < numEmotes; ++i) {
+            cachedNormalizedEmoteLabels.push_back(normalizeEmoji(std::string(emotes[i].label)));
+        }
+        emoteLabelsCached = true;
+    }
+}
+
 static std::vector<std::string> cachedLines;
 static std::vector<int> cachedHeights;
 
-void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount)
+// Scroll state (file scope so we can reset on new message)
+float scrollY = 0.0f;
+uint32_t lastTime = 0;
+uint32_t scrollStartDelay = 0;
+uint32_t pauseStart = 0;
+bool waitingToReset = false;
+bool scrollStarted = false;
+static bool manualScrolling = false;
+static bool didReset = false;
+
+// Rebuild control
+static bool s_dirty = true; // true = caches must be rebuilt
+static inline void markDirty()
 {
+    s_dirty = true;
+}
+
+// Forward declarations for scroll functions (defined after helper functions)
+void scrollUp();
+void scrollDown();
+
+static std::vector<bool> cachedIsHeader;
+static std::vector<bool> cachedIsMine;
+static std::vector<AckStatus> cachedAckForLine;
+
+// Time metadata for live label (index-aligned with cachedLines)
+static std::vector<uint32_t> cachedMsgTimestamp; // original message timestamp
+static std::vector<bool> cachedIsBootRelative;   // true if timestamp is boot-relative
+
+// Cached filtered messages to avoid recreating the deque on every frame
+static std::deque<StoredMessage> cachedFiltered;
+static ThreadMode lastFilterMode = ThreadMode::ALL;
+static int lastFilterChannel = -1;
+static uint32_t lastFilterPeer = 0;
+
+// C++11-friendly helpers (no generic-lambda params)
+template <typename T> static inline void trim_vec_front(std::vector<T> &v, size_t n)
+{
+    if (v.empty())
+        return;
+    size_t k = std::min(n, v.size());
+    v.erase(v.begin(), v.begin() + k);
+}
+
+static bool shedOldest(size_t n)
+{
+    const size_t before = cachedLines.size();
+    if (!before)
+        return false;
+
+    trim_vec_front(cachedLines, n);
+    trim_vec_front(cachedHeights, n);
+    trim_vec_front(cachedIsHeader, n);
+    trim_vec_front(cachedIsMine, n);
+    trim_vec_front(cachedAckForLine, n);
+    trim_vec_front(cachedMsgTimestamp, n);
+    trim_vec_front(cachedIsBootRelative, n);
+
+    // If we've shed a significant amount, shrink capacity to reduce memory footprint
+    if (n >= before / 2) {
+        cachedLines.shrink_to_fit();
+        cachedHeights.shrink_to_fit();
+        cachedIsHeader.shrink_to_fit();
+        cachedIsMine.shrink_to_fit();
+        cachedAckForLine.shrink_to_fit();
+        cachedMsgTimestamp.shrink_to_fit();
+        cachedIsBootRelative.shrink_to_fit();
+    }
+
+    // request a clean rebuild/relayout; draw code clamps scroll position
+    markDirty();
+    return cachedLines.size() < before;
+}
+
+template <typename F> static bool retry_on_oom(F &&fn, size_t shedCount = 16, int maxRetries = 3)
+{
+#if MR_HAS_EXCEPTIONS
+    for (int attempt = 0; attempt < maxRetries; ++attempt) {
+        try {
+            fn();
+            return true;
+        } catch (const std::bad_alloc &) {
+            if (!shedOldest(shedCount))
+                return false;
+        }
+    }
+    return false;
+#else
+    // Without exceptions: shed once and attempt the operation
+    shedOldest(shedCount);
+    fn();
+    return true;
+#endif
+}
+
+// ---- Low-RAM guards for line buffers ----
+// Absolute caps; tune per device via build flags
+#ifndef MR_MAX_TOTAL_LINES
+#define MR_MAX_TOTAL_LINES 512
+#endif
+#ifndef MR_MAX_LINES_PER_MESSAGE
+#define MR_MAX_LINES_PER_MESSAGE 32
+#endif
+#ifndef MR_SHED_BATCH
+#define MR_SHED_BATCH 64
+#endif
+#ifndef MR_HIGH_WATER_MARK
+#define MR_HIGH_WATER_MARK 384
+#endif
+
+static constexpr size_t kMaxTotalLines = MR_MAX_TOTAL_LINES;
+static constexpr size_t kMaxLinesPerMessage = MR_MAX_LINES_PER_MESSAGE;
+static constexpr size_t kShedBatch = MR_SHED_BATCH;
+static constexpr size_t kHighWaterMark = MR_HIGH_WATER_MARK; // Start shedding when we hit this many lines
+
+// Check if we should proactively shed cache to prevent memory issues
+static inline void checkMemoryPressure()
+{
+    if (cachedLines.size() >= kHighWaterMark) {
+        LOG_DEBUG("MessageRenderer: Cache high water mark reached (%zu lines), proactive shedding", cachedLines.size());
+        shedOldest(kShedBatch);
+    }
+}
+
+// Reserve for the lines vector with clamping and exception safety.
+static bool try_reserve_lines(std::vector<std::string> &v, size_t want)
+{
+    if (want > kMaxTotalLines)
+        want = kMaxTotalLines;
+#if MR_HAS_EXCEPTIONS
+    try {
+        // Never request less than current size() to avoid shrink reallocation.
+        if (want < v.size())
+            want = v.size();
+        v.reserve(want);
+        return true;
+    } catch (const std::bad_alloc &) {
+        // Caller decides whether to shed caches or continue without reserve.
+        return false;
+    }
+#else
+    // Best-effort: skip pre-reserve; proceed without clamping memory
+    (void)v;
+    (void)want;
+    return true;
+#endif
+}
+
+// UTF-8 skip helper
+static inline size_t utf8CharLen(uint8_t c)
+{
+    if ((c & 0xE0) == 0xC0)
+        return 2;
+    if ((c & 0xF0) == 0xE0)
+        return 3;
+    if ((c & 0xF8) == 0xF0)
+        return 4;
+    return 1;
+}
+
+// Remove variation selectors (FE0F) and skin tone modifiers from emoji so they match your labels
+std::string normalizeEmoji(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size()); // Pre-allocate to avoid reallocations
+
+    for (size_t i = 0; i < s.size();) {
+        uint8_t c = static_cast<uint8_t>(s[i]);
+        size_t len = utf8CharLen(c);
+
+        // Skip variation selector (U+FE0F): EF B8 8F
+        if (c == 0xEF && i + 2 < s.size() && (uint8_t)s[i + 1] == 0xB8 && (uint8_t)s[i + 2] == 0x8F) {
+            i += 3;
+            continue;
+        }
+
+        // Skip Zero Width Joiner (U+200D): E2 80 8D
+        // Also skip the following gender/modifier symbol if present
+        if (c == 0xE2 && i + 2 < s.size() && (uint8_t)s[i + 1] == 0x80 && (uint8_t)s[i + 2] == 0x8D) {
+            i += 3;
+            // Skip the next character which is typically a gender symbol (♂/♀) or other modifier
+            if (i < s.size()) {
+                uint8_t next = static_cast<uint8_t>(s[i]);
+                size_t nextLen = utf8CharLen(next);
+                i += nextLen;
+                // Also skip variation selector after the gender symbol if present
+                if (i + 2 < s.size() && (uint8_t)s[i] == 0xEF && (uint8_t)s[i + 1] == 0xB8 && (uint8_t)s[i + 2] == 0x8F) {
+                    i += 3;
+                }
+            }
+            continue;
+        }
+
+        // Skip skin tone modifiers (U+1F3FB-U+1F3FF): F0 9F 8F BB-BF
+        if (c == 0xF0 && i + 3 < s.size() && (uint8_t)s[i + 1] == 0x9F && (uint8_t)s[i + 2] == 0x8F &&
+            ((uint8_t)s[i + 3] >= 0xBB && (uint8_t)s[i + 3] <= 0xBF)) {
+            i += 4;
+            continue;
+        }
+
+        out.append(s, i, len);
+        i += len;
+    }
+    return out;
+}
+
+// Replace unknown 4-byte emoji with upside-down question mark
+std::string replaceUnknownEmoji(const std::string &s, const Emote *emotes, int emoteCount)
+{
+    ensureEmoteLabelsNormalized(); // Ensure cache is ready
+
+    // Normalize input to strip variation selectors and skin tone modifiers first
+    const std::string normInput = normalizeEmoji(s);
+
+    std::string out;
+    out.reserve(normInput.size());
+
+    for (size_t i = 0; i < normInput.size();) {
+        uint8_t c = static_cast<uint8_t>(normInput[i]);
+        size_t charLen = utf8CharLen(c);
+
+        // Check if this matches a known emote
+        bool isKnownEmote = false;
+        for (int e = 0; e < emoteCount; ++e) {
+            const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+            size_t labelLen = labelNorm.length();
+            if (labelLen > 0 && i + labelLen <= normInput.size() && normInput.compare(i, labelLen, labelNorm) == 0) {
+                isKnownEmote = true;
+                out.append(normInput, i, labelLen);
+                i += labelLen;
+                break;
+            }
+        }
+
+        if (isKnownEmote) {
+            continue;
+        }
+
+        // Check if this is a 3-byte emoji or a 4-byte emoji (most modern emoji are 4-byte UTF-8)
+        bool isUnknownEmoji = false;
+        if (charLen == 4 && c == 0xF0) {
+            // 4-byte emoji starting with 0xF0 (U+10000 and above)
+            isUnknownEmoji = true;
+        } else if (charLen == 3 && c == 0xE2 && i + 1 < normInput.size()) {
+            // 3-byte sequences starting with 0xE2 - need to check second byte
+            uint8_t b2 = static_cast<uint8_t>(normInput[i + 1]);
+            // E2 80 XX = General Punctuation (U+2000-U+206F)
+            if (b2 == 0x80 && i + 2 < normInput.size()) {
+                uint8_t b3 = static_cast<uint8_t>(normInput[i + 2]);
+                // E2 80 8D = Zero Width Joiner (U+200D) - part of composite emoji
+                if (b3 == 0x8D) {
+                    isUnknownEmoji = true;
+                }
+                // Other E2 80 XX are punctuation (', ", –, —) - keep as-is
+            }
+            // E2 81 XX = Subscripts/Superscripts (U+2070-U+209F) - NOT emoji
+            // E2 86-97 XX = Arrows, Math, Technical (U+2190-U+27BF) - treat as emoji
+            // E2 98-9B XX = Miscellaneous Symbols (U+2600-U+26FF) - includes ⚡☀️❤️ - emoji!
+            // E2 9C-9F XX = Dingbats (U+2700-U+27BF) - emoji!
+            else if (b2 >= 0x86 && b2 <= 0x9F) {
+                isUnknownEmoji = true; // Arrows, symbols, dingbats
+            }
+        } else if (charLen == 3 && c == 0xE3) {
+            // 3-byte emoji starting with 0xE3 (U+3000-U+3FFF range)
+            // Includes CJK Symbols and some emoji-like characters
+            isUnknownEmoji = true;
+        } else if (charLen == 3 && c == 0xEF && i + 1 < normInput.size()) {
+            // 3-byte sequences starting with 0xEF - check for variation selectors
+            uint8_t b2 = static_cast<uint8_t>(normInput[i + 1]);
+            uint8_t b3 = static_cast<uint8_t>(normInput[i + 2]);
+            // EF B8 8F = Variation Selector-16 (U+FE0F) - emoji presentation
+            if (b2 == 0xB8 && b3 == 0x8F) {
+                isUnknownEmoji = true;
+            }
+        }
+
+        if (isUnknownEmoji) {
+            // Unknown emoji - replace with upside-down question mark
+            out.append("\xC2\xBF"); // ¿ in UTF-8
+            i += charLen;
+        } else {
+            // Regular character - keep it
+            out.append(normInput, i, charLen);
+            i += charLen;
+        }
+    }
+
+    return out;
+}
+
+int getStringWidthWithEmotes(OLEDDisplay *display, const std::string &line, const Emote *emotes, int emoteCount)
+{
+    ensureEmoteLabelsNormalized(); // Ensure cache is ready
+
+    const std::string normLine = normalizeEmoji(line);
+    int totalWidth = 0;
+
+    for (size_t i = 0; i < normLine.length();) {
+        bool matched = false;
+        for (int e = 0; e < emoteCount; ++e) {
+            const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+            const size_t emojiLen = labelNorm.length();
+            if (emojiLen && normLine.compare(i, emojiLen, labelNorm) == 0) {
+                totalWidth += emotes[e].width + 1; // emote width + spacing
+                i += emojiLen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            size_t charLen = utf8CharLen(static_cast<uint8_t>(normLine[i]));
+            std::string singleChar = normLine.substr(i, charLen);
+#if defined(OLED_UA) || defined(OLED_RU)
+            totalWidth += display->getStringWidth(singleChar.c_str(), singleChar.length(), true);
+#else
+            totalWidth += display->getStringWidth(singleChar.c_str());
+#endif
+            i += charLen;
+        }
+    }
+    return totalWidth;
+}
+
+static void drawMessageScrollbar(OLEDDisplay *display, int visibleHeight, int totalHeight, int scrollOffset, int startY)
+{
+    if (totalHeight <= visibleHeight)
+        return; // no scrollbar needed
+
+    int scrollbarX = display->getWidth() - 2;
+    int scrollbarHeight = visibleHeight;
+    int thumbHeight = std::max(6, (scrollbarHeight * visibleHeight) / totalHeight);
+    int maxScroll = std::max(1, totalHeight - visibleHeight);
+    int thumbY = startY + (scrollbarHeight - thumbHeight) * scrollOffset / maxScroll;
+
+    for (int i = 0; i < thumbHeight; i++) {
+        display->setPixel(scrollbarX, thumbY + i);
+    }
+}
+
+void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount,
+                          bool isMessageHeader)
+{
+    ensureEmoteLabelsNormalized(); // Ensure cache is ready
+
+    // Normalize the incoming line so variation selectors and skin tones don't render as stray glyphs
+    const std::string normLine = normalizeEmoji(line);
     int cursorX = x;
     const int fontHeight = FONT_HEIGHT_SMALL;
 
-    // === Step 1: Find tallest emote in the line ===
+    // Step 1: Find tallest emote in the line
     int maxIconHeight = fontHeight;
-    for (size_t i = 0; i < line.length();) {
+    for (size_t i = 0; i < normLine.length();) {
         bool matched = false;
         for (int e = 0; e < emoteCount; ++e) {
-            size_t emojiLen = strlen(emotes[e].label);
-            if (line.compare(i, emojiLen, emotes[e].label) == 0) {
+            // Compare against cached normalized label
+            const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+            const size_t emojiLen = labelNorm.length();
+            if (emojiLen && normLine.compare(i, emojiLen, labelNorm) == 0) {
                 if (emotes[e].height > maxIconHeight)
                     maxIconHeight = emotes[e].height;
                 i += emojiLen;
@@ -81,31 +440,22 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string 
             }
         }
         if (!matched) {
-            uint8_t c = static_cast<uint8_t>(line[i]);
-            if ((c & 0xE0) == 0xC0)
-                i += 2;
-            else if ((c & 0xF0) == 0xE0)
-                i += 3;
-            else if ((c & 0xF8) == 0xF0)
-                i += 4;
-            else
-                i += 1;
+            i += utf8CharLen(static_cast<uint8_t>(normLine[i]));
         }
     }
 
-    // === Step 2: Baseline alignment ===
+    // Step 2: Baseline alignment
     int lineHeight = std::max(fontHeight, maxIconHeight);
     int baselineOffset = (lineHeight - fontHeight) / 2;
     int fontY = y + baselineOffset;
-    int fontMidline = fontY + fontHeight / 2;
 
-    // === Step 3: Render line in segments ===
+    // Step 3: Render line in segments
     size_t i = 0;
     bool inBold = false;
 
-    while (i < line.length()) {
+    while (i < normLine.length()) {
         // Check for ** start/end for faux bold
-        if (line.compare(i, 2, "**") == 0) {
+        if (normLine.compare(i, 2, "**") == 0) {
             inBold = !inBold;
             i += 2;
             continue;
@@ -117,389 +467,1108 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string 
         size_t emojiLen = 0;
 
         for (int e = 0; e < emoteCount; ++e) {
-            size_t pos = line.find(emotes[e].label, i);
+            const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+            if (labelNorm.empty())
+                continue;
+            size_t pos = normLine.find(labelNorm, i);
             if (pos != std::string::npos && (nextEmotePos == std::string::npos || pos < nextEmotePos)) {
                 nextEmotePos = pos;
                 matchedEmote = &emotes[e];
-                emojiLen = strlen(emotes[e].label);
+                emojiLen = labelNorm.length();
             }
         }
 
         // Render normal text segment up to the emote or bold toggle
-        size_t nextControl = std::min(nextEmotePos, line.find("**", i));
+        size_t nextControl = std::min(nextEmotePos, normLine.find("**", i));
         if (nextControl == std::string::npos)
-            nextControl = line.length();
+            nextControl = normLine.length();
 
         if (nextControl > i) {
-            std::string textChunk = line.substr(i, nextControl - i);
-            if (inBold) {
-                // Faux bold: draw twice, offset by 1px
-                display->drawString(cursorX + 1, fontY, textChunk.c_str());
-            }
-            display->drawString(cursorX, fontY, textChunk.c_str());
+            std::string textChunk = normLine.substr(i, nextControl - i);
+
+            // Handle special characters - render char by char to override width
+            size_t j = 0;
+            while (j < textChunk.length()) {
+                size_t charLen = utf8CharLen(static_cast<uint8_t>(textChunk[j]));
+
+                // Check if this is the ° character followed by C or F
+                if (charLen == 2 && (uint8_t)textChunk[j] == 0xC2 && j + 1 < textChunk.length() &&
+                    (uint8_t)textChunk[j + 1] == 0xB0 && j + 2 < textChunk.length() &&
+                    (textChunk[j + 2] == 'C' || textChunk[j + 2] == 'F')) {
+                    // Render °C or °F as a single unit to avoid spacing issues
+                    std::string tempUnit = textChunk.substr(j, 3); // °C or °F
+                    if (inBold) {
+                        display->drawString(cursorX + 1, fontY, tempUnit.c_str());
+                    }
+                    display->drawString(cursorX, fontY, tempUnit.c_str());
 #if defined(OLED_UA) || defined(OLED_RU)
-            cursorX += display->getStringWidth(textChunk.c_str(), textChunk.length(), true);
+                    cursorX += display->getStringWidth(tempUnit.c_str(), tempUnit.length(), true);
 #else
-            cursorX += display->getStringWidth(textChunk.c_str());
+                    cursorX += display->getStringWidth(tempUnit.c_str());
 #endif
+                    j += 3;
+                } else {
+                    // Regular character - render it
+                    std::string singleChar = textChunk.substr(j, charLen);
+                    if (inBold) {
+                        display->drawString(cursorX + 1, fontY, singleChar.c_str());
+                    }
+                    display->drawString(cursorX, fontY, singleChar.c_str());
+#if defined(OLED_UA) || defined(OLED_RU)
+                    cursorX += display->getStringWidth(singleChar.c_str(), singleChar.length(), true);
+#else
+                    cursorX += display->getStringWidth(singleChar.c_str());
+#endif
+                    j += charLen;
+                }
+            }
+
             i = nextControl;
             continue;
         }
 
         // Render the emote (if found)
         if (matchedEmote && i == nextEmotePos) {
-            int iconY = fontMidline - matchedEmote->height / 2 - 1;
+            // For message headers with tiny fonts, bottom-align emoji with text
+            int iconY;
+#if defined(M5STACK_UNITC6L) || defined(USE_TINY_FONT)
+            if (isMessageHeader) {
+                // Bottom-align with 2px offset from pure bottom
+                iconY = y + fontHeight - matchedEmote->height + 2;
+            } else {
+                // Center vertically relative to font
+                iconY = fontY + (fontHeight - matchedEmote->height) / 2;
+            }
+#else
+            iconY = fontY + (fontHeight - matchedEmote->height) / 2;
+#endif
             display->drawXbm(cursorX, iconY, matchedEmote->width, matchedEmote->height, matchedEmote->bitmap);
             cursorX += matchedEmote->width + 1;
             i += emojiLen;
+            continue;
         } else {
             // No more emotes — render the rest of the line
-            std::string remaining = line.substr(i);
-            if (inBold) {
-                display->drawString(cursorX + 1, fontY, remaining.c_str());
-            }
-            display->drawString(cursorX, fontY, remaining.c_str());
-#if defined(OLED_UA) || defined(OLED_RU)
-            cursorX += display->getStringWidth(remaining.c_str(), remaining.length(), true);
-#else
-            cursorX += display->getStringWidth(remaining.c_str());
-#endif
+            std::string remaining = normLine.substr(i);
 
+            // Handle special characters - render char by char to override width
+            size_t j = 0;
+            while (j < remaining.length()) {
+                size_t charLen = utf8CharLen(static_cast<uint8_t>(remaining[j]));
+
+                // Check if this is the ° character followed by C or F
+                if (charLen == 2 && (uint8_t)remaining[j] == 0xC2 && j + 1 < remaining.length() &&
+                    (uint8_t)remaining[j + 1] == 0xB0 && j + 2 < remaining.length() &&
+                    (remaining[j + 2] == 'C' || remaining[j + 2] == 'F')) {
+                    // Render °C or °F as a single unit to avoid spacing issues
+                    std::string tempUnit = remaining.substr(j, 3); // °C or °F
+                    if (inBold) {
+                        display->drawString(cursorX + 1, fontY, tempUnit.c_str());
+                    }
+                    display->drawString(cursorX, fontY, tempUnit.c_str());
+#if defined(OLED_UA) || defined(OLED_RU)
+                    cursorX += display->getStringWidth(tempUnit.c_str(), tempUnit.length(), true);
+#else
+                    cursorX += display->getStringWidth(tempUnit.c_str());
+#endif
+                    j += 3;
+                } else {
+                    // Regular character - render it
+                    std::string singleChar = remaining.substr(j, charLen);
+                    if (inBold) {
+                        display->drawString(cursorX + 1, fontY, singleChar.c_str());
+                    }
+                    display->drawString(cursorX, fontY, singleChar.c_str());
+#if defined(OLED_UA) || defined(OLED_RU)
+                    cursorX += display->getStringWidth(singleChar.c_str(), singleChar.length(), true);
+#else
+                    cursorX += display->getStringWidth(singleChar.c_str());
+#endif
+                    j += charLen;
+                }
+            }
             break;
         }
     }
 }
 
+// Reset scroll state when new messages arrive
+void resetScrollState()
+{
+    scrollY = 0.0f;
+    scrollStarted = false;
+    waitingToReset = false;
+    scrollStartDelay = millis();
+    lastTime = millis();
+    manualScrolling = false;
+    didReset = false;
+}
+
+// Fully free cached message data from heap (no eager re-reserve)
+void clearMessageCache()
+{
+    // Drop contents and capacity for all aligned caches
+    cachedLines.clear();
+    cachedLines.shrink_to_fit();
+
+    cachedHeights.clear();
+    cachedHeights.shrink_to_fit();
+
+    cachedIsHeader.clear();
+    cachedIsHeader.shrink_to_fit();
+
+    cachedIsMine.clear();
+    cachedIsMine.shrink_to_fit();
+
+    cachedAckForLine.clear();
+    cachedAckForLine.shrink_to_fit();
+
+    cachedMsgTimestamp.clear();
+    cachedMsgTimestamp.shrink_to_fit();
+
+    cachedIsBootRelative.clear();
+    cachedIsBootRelative.shrink_to_fit();
+
+    cachedFiltered.clear();
+    cachedFiltered.shrink_to_fit();
+
+    // No need to clear emoji label cache - it's constant and reusable
+
+    // Rebuild from scratch on next draw
+    resetScrollState();
+    markDirty();
+}
+
+// Manual scroll controls (UP/DOWN)
+void scrollUp()
+{
+    manualScrolling = true;
+    scrollY -= 12;
+    if (scrollY < 0)
+        scrollY = 0;
+}
+
+void scrollDown()
+{
+    manualScrolling = true;
+
+    int totalHeight = 0;
+    for (int h : cachedHeights)
+        totalHeight += h;
+
+    int visibleHeight = screen->getHeight() - (FONT_HEIGHT_SMALL * 2);
+    int maxScroll = totalHeight - visibleHeight;
+    if (maxScroll < 0)
+        maxScroll = 0;
+
+    scrollY += 12;
+    if (scrollY > maxScroll)
+        scrollY = maxScroll;
+}
+
+void nudgeScroll(int8_t direction)
+{
+    if (direction == 0)
+        return;
+
+    if (cachedHeights.empty()) {
+        scrollY = 0.0f;
+        return;
+    }
+
+    OLEDDisplay *display = (screen != nullptr) ? screen->getDisplayDevice() : nullptr;
+    const int displayHeight = display ? display->getHeight() : 64;
+    const int navHeight = FONT_HEIGHT_SMALL;
+    const int usableHeight = std::max(0, displayHeight - navHeight);
+
+    int totalHeight = 0;
+    for (int h : cachedHeights)
+        totalHeight += h;
+
+    if (totalHeight <= usableHeight) {
+        scrollY = 0.0f;
+        return;
+    }
+
+    const int scrollStop = std::max(0, totalHeight - usableHeight + cachedHeights.back());
+    const int step = std::max(FONT_HEIGHT_SMALL, usableHeight / 3);
+
+    float newScroll = scrollY + static_cast<float>(direction) * static_cast<float>(step);
+    if (newScroll < 0.0f)
+        newScroll = 0.0f;
+    if (newScroll > scrollStop)
+        newScroll = static_cast<float>(scrollStop);
+
+    if (newScroll != scrollY) {
+        scrollY = newScroll;
+        waitingToReset = false;
+        scrollStarted = false;
+        scrollStartDelay = millis();
+        lastTime = millis();
+    }
+}
+
+// Current thread state
+static ThreadMode currentMode = ThreadMode::ALL;
+static int currentChannel = -1;
+static uint32_t currentPeer = 0;
+
+// Registry of seen threads for manual toggle
+static std::vector<int> seenChannels;
+static std::vector<uint32_t> seenPeers;
+
+// Public helper so menus / store can clear stale registries
+void clearThreadRegistries()
+{
+    seenChannels.clear();
+    seenPeers.clear();
+}
+
+// Setter so other code can switch threads
+void setThreadMode(ThreadMode mode, int channel /* = -1 */, uint32_t peer /* = 0 */)
+{
+    currentMode = mode;
+    currentChannel = channel;
+    currentPeer = peer;
+    // Immediately refresh the view after a mode change
+    resetScrollState(); // clears scroll & prepares for a fresh layout
+    markDirty();        // forces cache rebuild on next draw
+    didReset = false;   // keep existing contract (we reset above)
+
+    // Track channels we’ve seen
+    if (mode == ThreadMode::CHANNEL && channel >= 0) {
+        if (std::find(seenChannels.begin(), seenChannels.end(), channel) == seenChannels.end()) {
+            seenChannels.push_back(channel);
+        }
+    }
+
+    // Track DMs we’ve seen
+    if (mode == ThreadMode::DIRECT && peer != 0) {
+        if (std::find(seenPeers.begin(), seenPeers.end(), peer) == seenPeers.end()) {
+            seenPeers.push_back(peer);
+        }
+    }
+}
+
+ThreadMode getThreadMode()
+{
+    return currentMode;
+}
+
+int getThreadChannel()
+{
+    return currentChannel;
+}
+
+uint32_t getThreadPeer()
+{
+    return currentPeer;
+}
+
+// Accessors for menuHandler
+const std::vector<int> &getSeenChannels()
+{
+    return seenChannels;
+}
+const std::vector<uint32_t> &getSeenPeers()
+{
+    return seenPeers;
+}
+
+static int centerYForRow(int y, int size)
+{
+    int midY = y + (FONT_HEIGHT_SMALL / 2);
+    return midY - (size / 2);
+}
+
+// Helpers for drawing status marks (thickened strokes)
+static void drawCheckMark(OLEDDisplay *display, int x, int y, int size)
+{
+    int topY = centerYForRow(y, size);
+    display->setColor(WHITE);
+    display->drawLine(x, topY + size / 2, x + size / 3, topY + size);
+    display->drawLine(x, topY + size / 2 + 1, x + size / 3, topY + size + 1);
+    display->drawLine(x + size / 3, topY + size, x + size, topY);
+    display->drawLine(x + size / 3, topY + size + 1, x + size, topY + 1);
+}
+
+static void drawXMark(OLEDDisplay *display, int x, int y, int size = 8)
+{
+    int topY = centerYForRow(y, size);
+    display->setColor(WHITE);
+    display->drawLine(x, topY, x + size, topY + size);
+    display->drawLine(x, topY + 1, x + size, topY + size + 1);
+    display->drawLine(x + size, topY, x, topY + size);
+    display->drawLine(x + size, topY + 1, x, topY + size + 1);
+}
+
+static void drawRelayMark(OLEDDisplay *display, int x, int y, int size = 8)
+{
+    int r = size / 2;
+    int centerY = centerYForRow(y, size) + r;
+    int centerX = x + r;
+    display->setColor(WHITE);
+    display->drawCircle(centerX, centerY, r);
+    display->drawLine(centerX, centerY - 2, centerX, centerY);
+    display->setPixel(centerX, centerY + 2);
+    display->drawLine(centerX - 1, centerY - 4, centerX + 1, centerY - 4);
+}
+
+static inline int getRenderedLineWidth(OLEDDisplay *display, const std::string &line, const Emote *emotes, int emoteCount)
+{
+    ensureEmoteLabelsNormalized(); // Ensure cache is ready
+
+    std::string normalized = normalizeEmoji(line);
+    int totalWidth = 0;
+
+    size_t i = 0;
+    while (i < normalized.length()) {
+        bool matched = false;
+        for (int e = 0; e < emoteCount; ++e) {
+            const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+            size_t emojiLen = labelNorm.length();
+            if (emojiLen > 0 && normalized.compare(i, emojiLen, labelNorm) == 0) {
+                totalWidth += emotes[e].width + 1; // +1 spacing
+                i += emojiLen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            size_t charLen = utf8CharLen(static_cast<uint8_t>(normalized[i]));
+
+            // Check if this is likely an emoji (4-byte UTF-8 starting with 0xF0, or 3-byte symbols)
+            if ((charLen >= 4 && (uint8_t)normalized[i] == 0xF0) ||
+                (charLen == 3 && ((uint8_t)normalized[i] == 0xE2 || (uint8_t)normalized[i] == 0xEF))) {
+                // Unknown emoji: use a reasonable width estimate
+                totalWidth += 16 + 1; // Most emojis are 16px + spacing
+            } else {
+                // Regular character - use actual font width
+#if defined(OLED_UA) || defined(OLED_RU)
+                totalWidth += display->getStringWidth(normalized.substr(i, charLen).c_str(), charLen, true);
+#else
+                totalWidth += display->getStringWidth(normalized.substr(i, charLen).c_str());
+#endif
+            }
+            i += charLen;
+        }
+    }
+    return totalWidth;
+}
+
 void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
+    // Ensure any boot-relative timestamps are upgraded if RTC is valid
+    messageStore.upgradeBootRelativeTimestamps();
+
+    if (!didReset) {
+        resetScrollState();
+        didReset = true;
+    }
+
     // Clear the unread message indicator when viewing the message
     hasUnreadMessage = false;
 
-    const meshtastic_MeshPacket &mp = devicestate.rx_text_message;
-    const char *msg = reinterpret_cast<const char *>(mp.decoded.payload.bytes);
+    // Check if we need to rebuild the filtered message list
+    bool filterChanged = (currentMode != lastFilterMode || currentChannel != lastFilterChannel || currentPeer != lastFilterPeer);
+
+    // In ALL mode, we should match the full message store size
+    // In filtered modes, check if our cache might be stale
+    size_t liveCount = messageStore.getLiveMessages().size();
+    bool messageSizeMismatch = (currentMode == ThreadMode::ALL && cachedFiltered.size() != liveCount) ||
+                               (currentMode != ThreadMode::ALL && cachedFiltered.size() > liveCount);
+
+    if (filterChanged || s_dirty || cachedFiltered.empty() || messageSizeMismatch) {
+        // Filter messages based on thread mode
+        cachedFiltered.clear();
+        cachedFiltered.shrink_to_fit(); // Release memory when rebuilding
+        for (const auto &m : messageStore.getLiveMessages()) {
+            bool include = false;
+            switch (currentMode) {
+            case ThreadMode::ALL:
+                include = true;
+                break;
+            case ThreadMode::CHANNEL:
+                if (m.type == MessageType::BROADCAST && (int)m.channelIndex == currentChannel)
+                    include = true;
+                break;
+            case ThreadMode::DIRECT:
+                if (m.dest != NODENUM_BROADCAST && (m.sender == currentPeer || m.dest == currentPeer))
+                    include = true;
+                break;
+            }
+            if (include)
+                cachedFiltered.push_back(m);
+        }
+
+        // Remember filter state
+        lastFilterMode = currentMode;
+        lastFilterChannel = currentChannel;
+        lastFilterPeer = currentPeer;
+    }
+
+    // Use cached filtered list
+    const std::deque<StoredMessage> &filtered = cachedFiltered;
 
     display->clear();
     display->setTextAlignment(TEXT_ALIGN_LEFT);
     display->setFont(FONT_SMALL);
-#if defined(M5STACK_UNITC6L)
-    const int fixedTopHeight = 24;
-    const int windowX = 0;
-    const int windowY = fixedTopHeight;
-    const int windowWidth = 64;
-    const int windowHeight = SCREEN_HEIGHT - fixedTopHeight;
-#else
     const int navHeight = FONT_HEIGHT_SMALL;
     const int scrollBottom = SCREEN_HEIGHT - navHeight;
     const int usableHeight = scrollBottom;
     const int textWidth = SCREEN_WIDTH;
 
-#endif
-    bool isInverted = (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_INVERTED);
-    bool isBold = config.display.heading_bold;
-
-    // === Set Title
+    // Title string depending on mode
+    static char titleBuf[32];
     const char *titleStr = "Messages";
+    switch (currentMode) {
+    case ThreadMode::ALL:
+        titleStr = "Messages";
+        break;
+    case ThreadMode::CHANNEL: {
+        const char *cname = channels.getName(currentChannel);
+        if (cname && cname[0]) {
+            snprintf(titleBuf, sizeof(titleBuf), "#%s", cname);
+        } else {
+            snprintf(titleBuf, sizeof(titleBuf), "Ch%d", currentChannel);
+        }
+        titleStr = titleBuf;
+        break;
+    }
+    case ThreadMode::DIRECT: {
+        meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentPeer);
+        if (node && node->has_user) {
+            // Apply emoji replacement to direct message title
+            std::string processedName = replaceUnknownEmoji(std::string(node->user.short_name), emotes, numEmotes);
+            snprintf(titleBuf, sizeof(titleBuf), "@%s", processedName.c_str());
+        } else {
+            snprintf(titleBuf, sizeof(titleBuf), "@%08x", currentPeer);
+        }
+        titleStr = titleBuf;
+        break;
+    }
+    }
 
-    // Check if we have more than an empty message to show
-    char messageBuf[237];
-    snprintf(messageBuf, sizeof(messageBuf), "%s", msg);
-    if (strlen(messageBuf) == 0) {
-        // === Header ===
+    if (filtered.empty()) {
+        // If current conversation is empty go back to ALL view
+        if (currentMode != ThreadMode::ALL) {
+            setThreadMode(ThreadMode::ALL);
+            resetScrollState();
+            markDirty();
+            return; // Next draw will rerun in ALL mode
+        }
+
+        // Still in ALL mode and no messages at all → show placeholder
         graphics::drawCommonHeader(display, x, y, titleStr);
+        didReset = false;
         const char *messageString = "No messages";
         int center_text = (SCREEN_WIDTH / 2) - (display->getStringWidth(messageString) / 2);
-#if defined(M5STACK_UNITC6L)
-        display->drawString(center_text, windowY + (windowHeight / 2) - (FONT_HEIGHT_SMALL / 2) - 5, messageString);
-#else
         display->drawString(center_text, getTextPositions(display)[2], messageString);
-#endif
         graphics::drawCommonFooter(display, x, y);
         return;
     }
+    if (s_dirty) {
+        // Check if we need to shed cache proactively before building new content
+        checkMemoryPressure();
 
-    // === Header Construction ===
-    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(getFrom(&mp));
-    char headerStr[80];
-    const char *sender = "???";
-#if defined(M5STACK_UNITC6L)
-    if (node && node->has_user)
-        sender = node->user.short_name;
-#else
-    if (node && node->has_user) {
-        if (SCREEN_WIDTH >= 200 && strlen(node->user.long_name) > 0) {
-            sender = node->user.long_name;
-        } else {
-            sender = node->user.short_name;
-        }
-    }
-#endif
-    uint32_t seconds = sinceReceived(&mp), minutes = seconds / 60, hours = minutes / 60, days = hours / 24;
-    uint8_t timestampHours, timestampMinutes;
-    int32_t daysAgo;
-    bool useTimestamp = deltaToTimestamp(seconds, &timestampHours, &timestampMinutes, &daysAgo);
+        // Build lines for filtered messages (newest first)
+        std::vector<std::string> allLines;
+        std::vector<bool> isMine;          // track alignment
+        std::vector<bool> isHeader;        // track header lines
+        std::vector<AckStatus> ackForLine; // per-header ACK badge
 
-    if (useTimestamp && minutes >= 15 && daysAgo == 0) {
-        std::string prefix = (daysAgo == 1 && SCREEN_WIDTH >= 200) ? "Yesterday" : "At";
-        if (config.display.use_12h_clock) {
-            bool isPM = timestampHours >= 12;
-            timestampHours = timestampHours % 12;
-            if (timestampHours == 0)
-                timestampHours = 12;
-            snprintf(headerStr, sizeof(headerStr), "%s %d:%02d%s from %s", prefix.c_str(), timestampHours, timestampMinutes,
-                     isPM ? "p" : "a", sender);
-        } else {
-            snprintf(headerStr, sizeof(headerStr), "%s %d:%02d from %s", prefix.c_str(), timestampHours, timestampMinutes,
-                     sender);
-        }
-    } else {
-#if defined(M5STACK_UNITC6L)
-        snprintf(headerStr, sizeof(headerStr), "%s from %s", UIRenderer::drawTimeDelta(days, hours, minutes, seconds).c_str(),
-                 sender);
-#else
-        snprintf(headerStr, sizeof(headerStr), "%s ago from %s", UIRenderer::drawTimeDelta(days, hours, minutes, seconds).c_str(),
-                 sender);
-#endif
-    }
-#if defined(M5STACK_UNITC6L)
-    graphics::drawCommonHeader(display, x, y, titleStr);
-    int headerY = getTextPositions(display)[1];
-    display->drawString(x, headerY, headerStr);
-    for (int separatorX = 0; separatorX < SCREEN_WIDTH; separatorX += 2) {
-        display->setPixel(separatorX, fixedTopHeight - 1);
-    }
-    cachedLines.clear();
-    std::string fullMsg(messageBuf);
-    std::string currentLine;
-    for (size_t i = 0; i < fullMsg.size();) {
-        unsigned char c = fullMsg[i];
-        size_t charLen = 1;
-        if ((c & 0xE0) == 0xC0)
-            charLen = 2;
-        else if ((c & 0xF0) == 0xE0)
-            charLen = 3;
-        else if ((c & 0xF8) == 0xF0)
-            charLen = 4;
-        std::string nextChar = fullMsg.substr(i, charLen);
-        std::string testLine = currentLine + nextChar;
-        if (display->getStringWidth(testLine.c_str()) > windowWidth) {
-            cachedLines.push_back(currentLine);
-            currentLine = nextChar;
-        } else {
-            currentLine = testLine;
+        // Reuse capacity but avoid giant reserves on tiny heaps.
+        // Start with a modest estimate; clamp and tolerate failure.
+        {
+            size_t baseCap = cachedLines.capacity() ? cachedLines.capacity() : 256;
+            size_t estimate = std::min(baseCap, kMaxTotalLines);
+            (void)try_reserve_lines(allLines, estimate);
+
+            // Match side vectors to whatever capacity we actually ended up with.
+            size_t cap = allLines.capacity();
+            reserve_best_effort(isMine, cap);
+            reserve_best_effort(isHeader, cap);
+            reserve_best_effort(ackForLine, cap);
         }
 
-        i += charLen;
-    }
-    if (!currentLine.empty())
-        cachedLines.push_back(currentLine);
-    cachedHeights = calculateLineHeights(cachedLines, emotes);
-    int yOffset = windowY;
-    int linesDrawn = 0;
-    for (size_t i = 0; i < cachedLines.size(); ++i) {
-        if (linesDrawn >= 2)
-            break;
-        int lineHeight = cachedHeights[i];
-        if (yOffset + lineHeight > windowY + windowHeight)
-            break;
-        drawStringWithEmotes(display, windowX, yOffset, cachedLines[i], emotes, numEmotes);
-        yOffset += lineHeight;
-        linesDrawn++;
-    }
-    screen->forceDisplay();
-#else
-    uint32_t now = millis();
-#ifndef EXCLUDE_EMOJI
-    // === Bounce animation setup ===
-    static uint32_t lastBounceTime = 0;
-    static int bounceY = 0;
-    const int bounceRange = 2;     // Max pixels to bounce up/down
-    const int bounceInterval = 10; // How quickly to change bounce direction (ms)
+        std::vector<uint32_t> msgTs;
+        std::vector<bool> isBootRel;
+        // Side buffers reserve best-effort (don’t throw if they can’t).
+        {
+            size_t cap = allLines.capacity();
+            reserve_best_effort(msgTs, cap);
+            reserve_best_effort(isBootRel, cap);
+        }
 
-    if (now - lastBounceTime >= bounceInterval) {
-        lastBounceTime = now;
-        bounceY = (bounceY + 1) % (bounceRange * 2);
-    }
-    for (int i = 0; i < numEmotes; ++i) {
-        const Emote &e = emotes[i];
-        if (strcmp(msg, e.label) == 0) {
-            int headerY = getTextPositions(display)[1]; // same as scrolling header line
-            display->drawString(x + 3, headerY, headerStr);
-            if (isInverted && isBold)
-                display->drawString(x + 4, headerY, headerStr);
+        for (auto it = filtered.begin(); it != filtered.end(); ++it) {
+            const auto &m = *it;
 
-            // Draw separator (same as scroll version)
-            for (int separatorX = 1; separatorX <= (display->getStringWidth(headerStr) + 2); separatorX += 2) {
-                display->setPixel(separatorX, headerY + ((isHighResolution) ? 19 : 13));
+            // Channel / destination labeling (single declaration)
+            char chanType[32] = "";
+            if (currentMode == ThreadMode::ALL) {
+                if (m.type == MessageType::BROADCAST) {
+                    snprintf(chanType, sizeof(chanType), "(Ch%d)", m.channelIndex);
+                } else {
+                    snprintf(chanType, sizeof(chanType), "(DM)");
+                }
             }
 
-            // Center the emote below the header line + separator + nav
-            int remainingHeight = SCREEN_HEIGHT - (headerY + FONT_HEIGHT_SMALL) - navHeight;
-            int emoteY = headerY + 6 + FONT_HEIGHT_SMALL + (remainingHeight - e.height) / 2 + bounceY - bounceRange;
-            display->drawXbm((SCREEN_WIDTH - e.width) / 2, emoteY, e.width, e.height, e.bitmap);
+            // We render time live; just reserve a conservative slot width (e.g., "999d")
+            const int timeSlotPx = display->getStringWidth("999d");
 
-            // Draw header at the end to sort out overlapping elements
-            graphics::drawCommonHeader(display, x, y, titleStr);
+            // Sender lookups (single set of declarations)
+            meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(m.sender);
+            meshtastic_NodeInfoLite *node_recipient = nodeDB->getMeshNode(m.dest);
+
+            char senderBuf[48] = "";
+#if defined(M5STACK_UNITC6L)
+            if (node && node->has_user && node->user.short_name && node->user.short_name[0] != '\0') {
+                // Use short_name directly without emoji replacement to avoid allocations
+                std::snprintf(senderBuf, sizeof(senderBuf), "%s", node->user.short_name);
+            } else {
+                // No long/short name → show NodeID in parentheses
+                snprintf(senderBuf, sizeof(senderBuf), "(%08x)", m.sender);
+            }
+
+            // If this is *our own* message, override senderBuf to who the recipient was
+            bool mine = (m.sender == nodeDB->getNodeNum());
+            if (mine && node_recipient && node_recipient->has_user && node_recipient->user.short_name &&
+                node_recipient->user.short_name[0] != '\0') {
+                // Use short_name directly without emoji replacement to avoid allocations
+                std::snprintf(senderBuf, sizeof(senderBuf), "%s", node_recipient->user.short_name);
+            }
+#else
+            if (node && node->has_user && node->user.long_name && node->user.long_name[0] != '\0') {
+                // Use long_name directly without emoji replacement to avoid allocations
+                std::snprintf(senderBuf, sizeof(senderBuf), "%s", node->user.long_name);
+            } else {
+                // No long/short name → show NodeID in parentheses
+                snprintf(senderBuf, sizeof(senderBuf), "(%08x)", m.sender);
+            }
+
+            // If this is *our own* message, override senderBuf to who the recipient was
+            bool mine = (m.sender == nodeDB->getNodeNum());
+            if (mine && node_recipient && node_recipient->has_user && node_recipient->user.long_name &&
+                node_recipient->user.long_name[0] != '\0') {
+                // Use long_name directly without emoji replacement to avoid allocations
+                std::snprintf(senderBuf, sizeof(senderBuf), "%s", node_recipient->user.long_name);
+            }
+#endif
+
+            // Compute how much room the sender label has (use timeSlotPx, NOT timeBuf)
+            int availWidth =
+                SCREEN_WIDTH - timeSlotPx - display->getStringWidth(chanType) - display->getStringWidth(" @...") - 10;
+            if (availWidth < 0)
+                availWidth = 0;
+
+            // Fit sender to available width - truncate senderBuf directly to avoid string allocations
+            size_t origLen = strlen(senderBuf);
+            while (senderBuf[0] && display->getStringWidth(senderBuf) > availWidth) {
+                // Remove last character (naive truncation, but avoids allocations)
+                size_t len = strlen(senderBuf);
+                if (len > 0)
+                    senderBuf[len - 1] = '\0';
+            }
+
+            // If we actually truncated, append "..."
+            if (strlen(senderBuf) < origLen && strlen(senderBuf) + 3 < sizeof(senderBuf)) {
+                strcat(senderBuf, "...");
+            }
+
+            // Final header line (no time here; time is drawn live during render)
+            char headerStr[96] = "";
+            if (mine)
+                std::snprintf(headerStr, sizeof(headerStr), "%s", chanType);
+            else
+                std::snprintf(headerStr, sizeof(headerStr), "@%s %s", senderBuf, chanType);
+
+            // Header line (guard memory)
+            if (!retry_on_oom([&] {
+                    allLines.emplace_back(headerStr); // Avoid temporary string construction
+                    isMine.push_back(mine);
+                    isHeader.push_back(true);
+                    ackForLine.push_back(m.ackStatus);
+                    // time metadata aligned with this header line
+                    msgTs.push_back(m.timestamp);
+                    isBootRel.push_back(m.isBootRelative);
+                })) {
+                break; // couldn't grow even after shedding
+            }
+
+            // Body lines - use message text directly to avoid allocations
+            const char *msgText = MessageStore::getText(m);
+
+            std::vector<std::string> wrapped = generateLines(display, "", msgText, textWidth);
+
+            // Cap per-message wrapped lines so one long message can't explode memory.
+            if (wrapped.size() > kMaxLinesPerMessage) {
+                // keep as many as possible, add ellipsis to last
+                wrapped.resize(kMaxLinesPerMessage);
+                if (!wrapped.empty()) {
+                    // Avoid huge reallocation by appending a tiny suffix
+                    wrapped.back() += " \xE2\x80\xA6"; // UTF-8 ellipsis
+                }
+            }
+            for (auto &ln : wrapped) {
+                if (!retry_on_oom([&] {
+                        allLines.push_back(std::move(ln));
+                        isMine.push_back(mine);
+                        isHeader.push_back(false);
+                        ackForLine.push_back(AckStatus::NONE);
+                        // keep vectors aligned (no per-body time in this section)
+                        msgTs.push_back(0);
+                        isBootRel.push_back(false);
+                    })) {
+                    break; // stop adding more for this message
+                }
+                // If we are nearing the hard cap, try to expand a little, else keep going.
+                if (allLines.size() + 8 >= allLines.capacity()) {
+                    (void)try_reserve_lines(allLines, allLines.size() + 32);
+                }
+                // If reserve still can’t grow and we’re truly huge, stop early.
+                if (allLines.size() >= kMaxTotalLines) {
+                    break;
+                }
+            }
+        }
+
+        // Heights can also OOM — compute with retry and then swap all caches
+        std::vector<int> newHeights;
+        if (!retry_on_oom([&] { newHeights = calculateLineHeights(allLines, emotes, isHeader); })) {
+            // keep existing caches; try again next time we become dirty
+            s_dirty = false;
             return;
         }
-    }
-#endif
-    // === Generate the cache key ===
-    size_t currentKey = (size_t)mp.from;
-    currentKey ^= ((size_t)mp.to << 8);
-    currentKey ^= ((size_t)mp.rx_time << 16);
-    currentKey ^= ((size_t)mp.id << 24);
 
-    if (cachedKey != currentKey) {
-        LOG_INFO("Onscreen message scroll cache key needs updating: cachedKey=0x%0x, currentKey=0x%x", cachedKey, currentKey);
-
-        // Cache miss - regenerate lines and heights
-        cachedLines = generateLines(display, headerStr, messageBuf, textWidth);
-        cachedHeights = calculateLineHeights(cachedLines, emotes);
-        cachedKey = currentKey;
-    } else {
-        // Cache hit but update the header line with current time information
-        cachedLines[0] = std::string(headerStr);
-        // The header always has a fixed height since it doesn't contain emotes
-        // As per calculateLineHeights logic for lines without emotes:
-        cachedHeights[0] = FONT_HEIGHT_SMALL - 2;
-        if (cachedHeights[0] < 8)
-            cachedHeights[0] = 8; // minimum safety
+        // swap into persistent caches (fast, avoids realloc)
+        cachedLines.clear();
+        cachedLines.swap(allLines);
+        cachedHeights.clear();
+        cachedHeights.swap(newHeights);
+        cachedIsHeader.clear();
+        cachedIsHeader.swap(isHeader);
+        cachedIsMine.clear();
+        cachedIsMine.swap(isMine);
+        cachedAckForLine.clear();
+        cachedAckForLine.swap(ackForLine);
+        cachedMsgTimestamp.clear();
+        cachedMsgTimestamp.swap(msgTs);
+        cachedIsBootRelative.clear();
+        cachedIsBootRelative.swap(isBootRel);
+        s_dirty = false;
     }
 
-    // === Scrolling logic ===
+    // Scrolling logic (reverse auto-scroll + manual override)
+    // Newest-at-bottom is enforced by building lines via filtered.rbegin()->rend()
     int totalHeight = 0;
-    for (size_t i = 1; i < cachedHeights.size(); ++i) {
+    for (size_t i = 0; i < cachedHeights.size(); ++i) {
         totalHeight += cachedHeights[i];
     }
-    int usableScrollHeight = usableHeight - cachedHeights[0]; // remove header height
-    int scrollStop = std::max(0, totalHeight - usableScrollHeight + cachedHeights.back());
+    int usableScrollHeight = usableHeight;
 
-    static float scrollY = 0.0f;
-    static uint32_t lastTime = 0, scrollStartDelay = 0, pauseStart = 0;
-    static bool waitingToReset = false, scrollStarted = false;
-
-    // === Smooth scrolling adjustment ===
-    // You can tweak this divisor to change how smooth it scrolls.
-    // Lower = smoother, but can feel slow.
+#ifndef USE_EINK
+    uint32_t now = millis();
     float delta = (now - lastTime) / 400.0f;
     lastTime = now;
+    const float scrollSpeed = 2.0f;
 
-    const float scrollSpeed = 2.0f; // pixels per second
-
-    // Delay scrolling start by 2 seconds
     if (scrollStartDelay == 0)
         scrollStartDelay = now;
     if (!scrollStarted && now - scrollStartDelay > 2000)
         scrollStarted = true;
 
-    if (totalHeight > usableScrollHeight) {
+    // bottom alignment (one text row above bottom)
+    int kBottomPadPx = FONT_HEIGHT_SMALL; // One line of spacing from bottom
+    int bottomOffsetOneRow = totalHeight - usableScrollHeight + kBottomPadPx;
+    if (bottomOffsetOneRow < 0)
+        bottomOffsetOneRow = 0; // guard small lists
+
+    // Auto-scroll logic when not manually scrolling
+    if (!manualScrolling && totalHeight > usableScrollHeight) {
         if (scrollStarted) {
             if (!waitingToReset) {
-                scrollY += delta * scrollSpeed;
-                if (scrollY >= scrollStop) {
-                    scrollY = scrollStop;
+                scrollY -= delta * scrollSpeed;
+                if (scrollY <= 0) {
+                    scrollY = 0;
                     waitingToReset = true;
                     pauseStart = lastTime;
                 }
             } else if (lastTime - pauseStart > 3000) {
-                scrollY = 0;
+                scrollY = bottomOffsetOneRow;
                 waitingToReset = false;
                 scrollStarted = false;
                 scrollStartDelay = lastTime;
             }
+        } else {
+            // Initial position: snap to bottom (newest messages visible)
+            scrollY = bottomOffsetOneRow;
         }
-    } else {
+    } else if (!manualScrolling) {
         scrollY = 0;
     }
+#else
+    // E-Ink: disable autoscroll but allow manual scrolling
+    int kBottomPadPx = FONT_HEIGHT_SMALL; // One line of spacing from bottom
+    int bottomOffsetOneRow = totalHeight - usableScrollHeight + kBottomPadPx;
+    if (bottomOffsetOneRow < 0)
+        bottomOffsetOneRow = 0; // guard small lists
 
-    int scrollOffset = static_cast<int>(scrollY);
-    int yOffset = -scrollOffset + getTextPositions(display)[1];
-    for (int separatorX = 1; separatorX <= (display->getStringWidth(headerStr) + 2); separatorX += 2) {
-        display->setPixel(separatorX, yOffset + ((isHighResolution) ? 19 : 13));
+    // Only reset to bottom if not manually scrolling
+    if (!manualScrolling) {
+        scrollY = bottomOffsetOneRow;
     }
 
-    // === Render visible lines ===
-    renderMessageContent(display, cachedLines, cachedHeights, x, yOffset, scrollBottom, emotes, numEmotes, isInverted, isBold);
+    // Clamp scroll position
+    int maxScroll = totalHeight - usableScrollHeight;
+    if (maxScroll < 0)
+        maxScroll = 0;
+    if (scrollY < 0)
+        scrollY = 0;
+    if (scrollY > maxScroll)
+        scrollY = maxScroll;
 
-    // Draw header at the end to sort out overlapping elements
-    graphics::drawCommonHeader(display, x, y, titleStr);
+    waitingToReset = false;
+    scrollStarted = false;
+    lastTime = millis();
 #endif
+
+    int finalScroll = (int)scrollY;
+    int yOffset = -finalScroll + getTextPositions(display)[1];
+
+    // Render visible lines (clamp counts defensively)
+    const size_t N =
+        std::min({cachedLines.size(), cachedHeights.size(), cachedIsHeader.size(), cachedIsMine.size(), cachedAckForLine.size()});
+    for (size_t i = 0; i < N; ++i) {
+        int lineY = yOffset;
+        for (size_t j = 0; j < i; ++j)
+            lineY += cachedHeights[j];
+
+        if (lineY > -cachedHeights[i] && lineY < (scrollBottom + cachedHeights[i])) {
+            if (cachedIsHeader[i]) {
+                // ---- LIVE time computation (same logic as before) ----
+                uint32_t ts = (i < cachedMsgTimestamp.size()) ? cachedMsgTimestamp[i] : 0;
+                bool isBootRel = (i < cachedIsBootRelative.size()) ? cachedIsBootRelative[i] : false;
+
+                uint32_t nowSecs = getValidTime(RTCQuality::RTCQualityDevice, true);
+                uint32_t seconds = 0;
+                bool invalidTime = true;
+
+                if (ts > 0 && nowSecs > 0) {
+                    if (nowSecs >= ts) {
+                        seconds = nowSecs - ts;
+                        invalidTime = (seconds > 315360000); // >10 years
+                    } else {
+                        uint32_t ahead = ts - nowSecs;
+                        if (ahead <= 600) { // allow small skew
+                            seconds = 0;
+                            invalidTime = false;
+                        }
+                    }
+                } else if (ts > 0 && nowSecs == 0) {
+                    // RTC not valid: only trust boot-relative if same boot
+                    uint32_t bootNow = millis() / 1000;
+                    if (isBootRel && ts <= bootNow) {
+                        seconds = bootNow - ts;
+                        invalidTime = false;
+                    } else {
+                        invalidTime = true;
+                    }
+                }
+
+                char tbuf[16];
+                if (invalidTime) {
+                    snprintf(tbuf, sizeof(tbuf), "???");
+                } else if (seconds < 60) {
+                    snprintf(tbuf, sizeof(tbuf), "%us", seconds);
+                } else if (seconds < 3600) {
+                    snprintf(tbuf, sizeof(tbuf), "%um", seconds / 60);
+                } else if (seconds < 86400) {
+                    snprintf(tbuf, sizeof(tbuf), "%uh", seconds / 3600);
+                } else {
+                    snprintf(tbuf, sizeof(tbuf), "%ud", seconds / 86400);
+                }
+
+                // Compose full header using static buffer to avoid heap allocation per frame
+                static char fullHeaderBuf[128];
+                snprintf(fullHeaderBuf, sizeof(fullHeaderBuf), "%s %s", tbuf, cachedLines[i].c_str());
+
+#if defined(M5STACK_UNITC6L) || defined(USE_TINY_FONT)
+                // Find tallest emoji in header for underline positioning
+                int tallestInHeader = FONT_HEIGHT_SMALL;
+                // Check if header contains any emoji (avoid normalizing fullHeader string)
+                for (int e = 0; e < numEmotes; ++e) {
+                    const std::string &labelNorm = cachedNormalizedEmoteLabels[e];
+                    if (!labelNorm.empty() && cachedLines[i].find(labelNorm) != std::string::npos) {
+                        tallestInHeader = std::max(tallestInHeader, emotes[e].height);
+                    }
+                }
+#endif
+
+                // Render header (measure/draw/underline using the full string)
+                int w = getRenderedLineWidth(display, std::string(fullHeaderBuf), emotes, numEmotes);
+                int headerX = cachedIsMine[i] ? (SCREEN_WIDTH - w - 2) : x;
+                drawStringWithEmotes(display, headerX, lineY, std::string(fullHeaderBuf), emotes, numEmotes, true);
+
+                // Draw ACK/NACK mark for our own messages
+                if (cachedIsMine[i]) {
+                    int markX = headerX - 10;
+                    int markY = lineY;
+                    if (cachedAckForLine[i] == AckStatus::ACKED) {
+                        drawCheckMark(display, markX, markY, 8);
+                    } else if (cachedAckForLine[i] == AckStatus::NACKED || cachedAckForLine[i] == AckStatus::TIMEOUT) {
+                        drawXMark(display, markX, markY, 8);
+                    } else if (cachedAckForLine[i] == AckStatus::RELAYED) {
+                        drawRelayMark(display, markX, markY, 8);
+                    }
+                    // AckStatus::NONE → show nothing
+                }
+
+                // Draw underline just under header text (not under emojis)
+#if defined(M5STACK_UNITC6L) || defined(USE_TINY_FONT)
+                // Position underline based on whether header has tall emoji
+                int underlineY = (tallestInHeader > FONT_HEIGHT_SMALL)
+                                     ? lineY + FONT_HEIGHT_SMALL + 3 // 3px gap when emoji present
+                                     : lineY + FONT_HEIGHT_SMALL;    // No gap for text-only headers
+#else
+                int underlineY = lineY + FONT_HEIGHT_SMALL;
+#endif
+                for (int px = 0; px < w; ++px) {
+                    display->setPixel(headerX + px, underlineY);
+                }
+
+            } else {
+                // Render message line
+                if (cachedIsMine[i]) {
+                    // Calculate actual rendered width including emotes
+                    int renderedWidth = getRenderedLineWidth(display, cachedLines[i], emotes, numEmotes);
+                    constexpr int SCROLLBAR_WIDTH = 3;
+                    int rightX = SCREEN_WIDTH - renderedWidth - SCROLLBAR_WIDTH - 2;
+                    drawStringWithEmotes(display, rightX, lineY, cachedLines[i], emotes, numEmotes);
+                } else {
+                    drawStringWithEmotes(display, x, lineY, cachedLines[i], emotes, numEmotes);
+                }
+            }
+        }
+    }
+    int totalContentHeight = totalHeight;
+    int visibleHeight = usableHeight;
+
+    // Draw scrollbar
+    drawMessageScrollbar(display, visibleHeight, totalContentHeight, finalScroll, getTextPositions(display)[1]);
+    graphics::drawCommonHeader(display, x, y, titleStr);
     graphics::drawCommonFooter(display, x, y);
 }
 
 std::vector<std::string> generateLines(OLEDDisplay *display, const char *headerStr, const char *messageBuf, int textWidth)
 {
     std::vector<std::string> lines;
-    lines.push_back(std::string(headerStr)); // Header line is always first
+
+    // Pre-allocate reasonable capacity to avoid reallocations
+    lines.reserve(8); // Most messages won't exceed 8 lines
+
+    // Only push headerStr if it's not empty (prevents extra blank line after headers)
+    if (headerStr && headerStr[0] != '\0') {
+        lines.emplace_back(headerStr); // Use emplace_back to avoid temporary string
+    }
 
     std::string line, word;
-    for (int i = 0; messageBuf[i]; ++i) {
-        char ch = messageBuf[i];
-        if ((unsigned char)messageBuf[i] == 0xE2 && (unsigned char)messageBuf[i + 1] == 0x80 &&
+    // Pre-allocate string capacity for typical message lengths
+    line.reserve(64);
+    word.reserve(32);
+
+    for (int i = 0; messageBuf[i];) {
+        // Handle UTF-8 characters properly
+        uint8_t firstByte = static_cast<uint8_t>(messageBuf[i]);
+        size_t charLen = utf8CharLen(firstByte);
+
+        // Handle smart quotes replacement
+        if (firstByte == 0xE2 && i + 2 < (int)strlen(messageBuf) && (unsigned char)messageBuf[i + 1] == 0x80 &&
             (unsigned char)messageBuf[i + 2] == 0x99) {
-            ch = '\''; // plain apostrophe
-            i += 2;    // skip over the extra UTF-8 bytes
+            // Replace smart quote with plain apostrophe
+            if (messageBuf[i] == '\n') {
+                if (!word.empty())
+                    line += word;
+                if (!line.empty())
+                    lines.emplace_back(std::move(line));
+                line.clear();
+                word.clear();
+            } else if (messageBuf[i] == ' ') {
+                line += word;
+                line += ' ';
+                word.clear();
+            } else {
+                word += '\'';
+            }
+            i += 3; // skip the 3-byte UTF-8 sequence
+            continue;
         }
-        if (ch == '\n') {
+
+        // Extract the complete UTF-8 character
+        std::string utfChar;
+        utfChar.reserve(charLen);
+        for (size_t j = 0; j < charLen && messageBuf[i + j]; ++j) {
+            utfChar += messageBuf[i + j];
+        }
+
+        // Check if it's a newline or space (should be single byte)
+        if (charLen == 1 && messageBuf[i] == '\n') {
             if (!word.empty())
                 line += word;
             if (!line.empty())
-                lines.push_back(line);
+                lines.emplace_back(std::move(line));
             line.clear();
             word.clear();
-        } else if (ch == ' ') {
-            line += word + ' ';
+        } else if (charLen == 1 && messageBuf[i] == ' ') {
+            line += word;
+            line += ' ';
             word.clear();
         } else {
-            word += ch;
-            std::string test = line + word;
-// Keep these lines for diagnostics
-// LOG_INFO("Char: '%c' (0x%02X)", ch, (unsigned char)ch);
-// LOG_INFO("Current String: %s", test.c_str());
-// Note: there are boolean comparison uint16 (getStringWidth) with int (textWidth), hope textWidth is always positive :)
-#if defined(OLED_UA) || defined(OLED_RU)
-            uint16_t strWidth = display->getStringWidth(test.c_str(), test.length(), true);
-#else
-            uint16_t strWidth = display->getStringWidth(test.c_str());
-#endif
+            // Check if this is an emoji (before adding to word)
+            // Note: Don't treat ¿ as an emoji - it's a regular character replacement for unknown emoji
+            bool isEmoji = (charLen >= 4 && firstByte == 0xF0) || (charLen == 3 && (firstByte == 0xE2 || firstByte == 0xEF));
+
+            // If current word is not empty and we're about to add an emoji, flush word first
+            if (isEmoji && !word.empty()) {
+                // Flush current word to line
+                line += word;
+                word.clear();
+            }
+
+            // Add the complete UTF-8 character to word
+            word += utfChar;
+
+            // Check if adding this word would exceed the line width
+            std::string test_buffer = line + word;
+            uint16_t strWidth = getRenderedLineWidth(display, test_buffer, emotes, numEmotes);
+
             if (strWidth > textWidth) {
-                if (!line.empty())
-                    lines.push_back(line);
-                line = word;
+                if (!line.empty()) {
+                    // Line is full, wrap
+                    lines.emplace_back(std::move(line));
+                    line = std::move(word);
+                    word.clear();
+                } else {
+                    // Even a single word is too wide, force it to its own line
+                    lines.emplace_back(std::move(word));
+                    word.clear();
+                    line.clear();
+                }
+            }
+
+            // If we just added an emoji, flush it to line so next emoji can wrap independently
+            if (isEmoji) {
+                line += word;
                 word.clear();
             }
         }
+
+        i += charLen; // Move by the complete character length
     }
 
     if (!word.empty())
         line += word;
     if (!line.empty())
-        lines.push_back(line);
+        lines.emplace_back(std::move(line)); // Use move semantics
 
     return lines;
 }
-
-std::vector<int> calculateLineHeights(const std::vector<std::string> &lines, const Emote *emotes)
+std::vector<int> calculateLineHeights(const std::vector<std::string> &lines, const Emote *emotes,
+                                      const std::vector<bool> &isHeaderVec)
 {
+    // Tunables for layout control
+#if defined(M5STACK_UNITC6L) || defined(USE_TINY_FONT)
+    constexpr int HEADER_UNDERLINE_GAP = 1; // space between underline and first body line
+    constexpr int HEADER_UNDERLINE_PIX = 1; // underline thickness (1px row drawn)
+    constexpr int BODY_LINE_LEADING = -1;   // default vertical leading for normal body lines (was -3, +2 for more spacing)
+    constexpr int MESSAGE_BLOCK_GAP = 2;    // gap after a message block before a new header
+    constexpr int EMOTE_PADDING_ABOVE = 2;  // space above emote line (added to line above)
+    constexpr int EMOTE_PADDING_BELOW = 2;  // space below emote line (added to emote line)
+#else
+    constexpr int HEADER_UNDERLINE_GAP = 0; // space between underline and first body line
+    constexpr int HEADER_UNDERLINE_PIX = 1; // underline thickness (1px row drawn)
+    constexpr int BODY_LINE_LEADING = -4;   // default vertical leading for normal body lines
+    constexpr int MESSAGE_BLOCK_GAP = 4;    // gap after a message block before a new header
+    constexpr int EMOTE_PADDING_ABOVE = 4;  // space above emote line (added to line above)
+    constexpr int EMOTE_PADDING_BELOW = 3;  // space below emote line (added to emote line)
+#endif
+
     std::vector<int> rowHeights;
+    rowHeights.reserve(lines.size());
 
-    for (const auto &_line : lines) {
-        int lineHeight = FONT_HEIGHT_SMALL;
-        bool hasEmote = false;
+    ensureEmoteLabelsNormalized(); // Ensure cache is ready
 
+    // Helper lambda to detect if a line contains any emoji by normalizing both line and label
+    auto lineContainsEmoji = [&](const std::string &str) -> bool {
+        const std::string normLine = normalizeEmoji(str);
         for (int i = 0; i < numEmotes; ++i) {
-            const Emote &e = emotes[i];
-            if (_line.find(e.label) != std::string::npos) {
-                lineHeight = std::max(lineHeight, e.height);
-                hasEmote = true;
+            const std::string &normLabel = cachedNormalizedEmoteLabels[i];
+            if (normLine.find(normLabel) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t idx = 0; idx < lines.size(); ++idx) {
+        const auto &line = lines[idx];
+        const int baseHeight = FONT_HEIGHT_SMALL;
+
+        // Detect if THIS line contains an emote (normalize for comparison)
+        bool hasEmote = lineContainsEmoji(line);
+        int tallestEmote = baseHeight;
+        // Check known emotes for their actual height
+        if (hasEmote) {
+            const std::string normLine = normalizeEmoji(line);
+            for (int i = 0; i < numEmotes; ++i) {
+                const std::string &normLabel = cachedNormalizedEmoteLabels[i];
+                if (normLine.find(normLabel) != std::string::npos) {
+                    tallestEmote = std::max(tallestEmote, emotes[i].height);
+                }
             }
         }
 
-        // Apply tighter spacing if no emotes on this line
-        if (!hasEmote) {
-            lineHeight -= 2; // reduce by 2px for tighter spacing
-            if (lineHeight < 8)
-                lineHeight = 8; // minimum safety
+        bool nextHasEmote = false;
+        if (idx + 1 < lines.size()) {
+            nextHasEmote = lineContainsEmoji(lines[idx + 1]);
+        }
+
+        int lineHeight = baseHeight;
+
+        if (isHeaderVec[idx]) {
+            // Header line spacing
+#if defined(M5STACK_UNITC6L) || defined(USE_TINY_FONT)
+            // For tiny fonts, adjust spacing based on content
+            if (hasEmote) {
+                // With emoji: minimal spacing after underline
+                lineHeight = FONT_HEIGHT_SMALL + 4 + HEADER_UNDERLINE_GAP;
+            } else {
+                // Text only: standard spacing with underline
+                lineHeight = baseHeight + HEADER_UNDERLINE_PIX + HEADER_UNDERLINE_GAP;
+            }
+#else
+            lineHeight = baseHeight + HEADER_UNDERLINE_PIX + HEADER_UNDERLINE_GAP;
+#endif
+        } else {
+            // Base spacing for normal lines
+            int desiredBody = baseHeight + BODY_LINE_LEADING;
+
+            if (hasEmote) {
+                // Emote line: add overshoot + bottom padding
+                int overshoot = std::max(0, tallestEmote - baseHeight);
+                lineHeight = desiredBody + overshoot + EMOTE_PADDING_BELOW;
+            } else {
+                // Regular line: no emote → standard spacing
+                lineHeight = desiredBody;
+
+                // If next line has an emote → add top padding *here*
+                if (nextHasEmote) {
+                    lineHeight += EMOTE_PADDING_ABOVE;
+                }
+            }
+
+            // Add block gap if next is a header
+            if (idx + 1 < lines.size() && isHeaderVec[idx + 1]) {
+                lineHeight += MESSAGE_BLOCK_GAP;
+            }
         }
 
         rowHeights.push_back(lineHeight);
@@ -515,7 +1584,7 @@ void renderMessageContent(OLEDDisplay *display, const std::vector<std::string> &
         int lineY = yOffset;
         for (size_t j = 0; j < i; ++j)
             lineY += rowHeights[j];
-        if (lineY > -rowHeights[i] && lineY < scrollBottom) {
+        if (lineY > -rowHeights[i] && lineY < (scrollBottom + rowHeights[i])) {
             if (i == 0 && isInverted) {
                 display->drawString(x, lineY, lines[i].c_str());
                 if (isBold)
@@ -527,6 +1596,152 @@ void renderMessageContent(OLEDDisplay *display, const std::vector<std::string> &
     }
 }
 
+void handleNewMessage(OLEDDisplay *display, const StoredMessage &sm, const meshtastic_MeshPacket &packet)
+{
+    if (packet.from != 0) {
+        hasUnreadMessage = true;
+
+        // Determine if message belongs to a muted channel
+        bool isChannelMuted = false;
+        if (sm.type == MessageType::BROADCAST) {
+            const meshtastic_Channel channel = channels.getByIndex(packet.channel ? packet.channel : channels.getPrimaryIndex());
+            if (channel.settings.has_module_settings && channel.settings.module_settings.is_muted)
+                isChannelMuted = true;
+        }
+
+        // Banner logic
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(packet.from);
+        char longName[48] = "";
+#if defined(M5STACK_UNITC6L)
+        // Use short_name for C6L due to limited screen space
+        if (node && node->has_user && node->user.short_name && node->user.short_name[0] != '\0') {
+            // Apply emoji replacement to banner name
+            std::string processedName = replaceUnknownEmoji(std::string(node->user.short_name), emotes, numEmotes);
+            strncpy(longName, processedName.c_str(), sizeof(longName) - 1);
+            longName[sizeof(longName) - 1] = '\0';
+        } else {
+            // No long/short name → show NodeID in parentheses
+            snprintf(longName, sizeof(longName), "(%08x)", packet.from);
+        }
+#else
+        if (node && node->has_user && node->user.long_name && node->user.long_name[0] != '\0') {
+            // Apply emoji replacement to banner name
+            std::string processedName = replaceUnknownEmoji(std::string(node->user.long_name), emotes, numEmotes);
+            strncpy(longName, processedName.c_str(), sizeof(longName) - 1);
+            longName[sizeof(longName) - 1] = '\0';
+        } else {
+            // No long/short name → show NodeID in parentheses
+            snprintf(longName, sizeof(longName), "(%08x)", packet.from);
+        }
+#endif
+        int availWidth = display->getWidth() - (isHighResolution ? 40 : 20);
+        if (availWidth < 0)
+            availWidth = 0;
+
+        size_t origLen = strlen(longName);
+        while (longName[0] && display->getStringWidth(longName) > availWidth) {
+            longName[strlen(longName) - 1] = '\0';
+        }
+        if (strlen(longName) < origLen) {
+            strcat(longName, "...");
+        }
+        const char *msgRaw = reinterpret_cast<const char *>(packet.decoded.payload.bytes);
+
+        char banner[256];
+        bool isAlert = false;
+
+        // Check if alert detection is enabled via external notification module
+        if (moduleConfig.external_notification.alert_bell || moduleConfig.external_notification.alert_bell_vibra ||
+            moduleConfig.external_notification.alert_bell_buzzer) {
+            for (size_t i = 0; i < packet.decoded.payload.size && i < 100; i++) {
+                if (msgRaw[i] == '\x07') {
+                    isAlert = true;
+                    break;
+                }
+            }
+        }
+
+        if (isAlert) {
+            if (longName && longName[0])
+                snprintf(banner, sizeof(banner), "Alert Received from\n%s", longName);
+            else
+                strcpy(banner, "Alert Received");
+        } else {
+            // Skip muted channels unless it's an alert
+            if (isChannelMuted)
+                return;
+
+            if (longName && longName[0]) {
+                snprintf(banner, sizeof(banner), "New Message from\n%s", longName);
+            } else
+                strcpy(banner, "New Message");
+        }
+
+        // Append context (which channel or DM) so the banner shows where the message arrived
+        {
+            char contextBuf[64] = "";
+            if (sm.type == MessageType::BROADCAST) {
+                const char *cname = channels.getName(sm.channelIndex);
+                if (cname && cname[0])
+                    snprintf(contextBuf, sizeof(contextBuf), "in #%s", cname);
+                else
+                    snprintf(contextBuf, sizeof(contextBuf), "in Ch%d", sm.channelIndex);
+            }
+
+            if (contextBuf[0]) {
+                size_t cur = strlen(banner);
+                if (cur + 1 < sizeof(banner)) {
+                    if (cur > 0 && banner[cur - 1] != '\n') {
+                        banner[cur] = '\n';
+                        banner[cur + 1] = '\0';
+                        cur++;
+                    }
+                    strncat(banner, contextBuf, sizeof(banner) - cur - 1);
+                }
+            }
+        }
+
+        // Show banner for shorter time if currently viewing the messages screen,
+        // longer time if on any other screen (regardless of which thread we were last viewing)
+        bool onMessageScreen = graphics::isMessagesScreenActive();
+
+        if (shouldWakeOnReceivedMessage()) {
+            screen->setOn(true);
+        }
+
+        screen->showSimpleBanner(banner, onMessageScreen ? 1000 : 3000);
+    }
+
+    // Always focus into the correct conversation thread when a message with real text arrives
+    const char *msgText = MessageStore::getText(sm);
+    if (msgText && msgText[0] != '\0') {
+        setThreadFor(sm, packet);
+    }
+
+    // Reset scroll for a clean start
+    resetScrollState();
+    // Always mark dirty when a new message arrives so it appears immediately
+    markDirty();
+}
+
+void setThreadFor(const StoredMessage &sm, const meshtastic_MeshPacket &packet)
+{
+    if (packet.to == 0 || packet.to == NODENUM_BROADCAST) {
+        // Only mark dirty if we're actually changing threads
+        if (currentMode != ThreadMode::CHANNEL || currentChannel != (int)sm.channelIndex) {
+            setThreadMode(ThreadMode::CHANNEL, sm.channelIndex);
+        }
+    } else {
+        uint32_t localNode = nodeDB->getNodeNum();
+        uint32_t peer = (sm.sender == localNode) ? packet.to : sm.sender;
+        // Only mark dirty if we're actually changing threads
+        if (currentMode != ThreadMode::DIRECT || currentPeer != peer) {
+            setThreadMode(ThreadMode::DIRECT, -1, peer);
+        }
+    }
+}
+
 } // namespace MessageRenderer
 } // namespace graphics
+
 #endif

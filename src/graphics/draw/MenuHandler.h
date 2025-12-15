@@ -19,6 +19,7 @@ class menuHandler
         clock_face_picker,
         clock_menu,
         position_base_menu,
+        node_base_menu,
         gps_toggle_menu,
         gps_format_menu,
         compass_point_north_menu,
@@ -43,9 +44,18 @@ class menuHandler
         key_verification_final_prompt,
         trace_route_menu,
         throttle_message,
+        telemetry_sent_banner,
+        telemetry_no_sensors_banner,
+        telemetry_unavailable_banner,
+        message_response_menu,
+        message_viewmode_menu,
+        reply_menu,
+        delete_messages_menu,
         node_name_length_menu,
         FrameToggles,
-        DisplayUnits
+        DisplayUnits,
+        env_menu,
+        env_source_picker
     };
     static screenMenus menuQueue;
 
@@ -61,6 +71,9 @@ class menuHandler
     static void TwelveHourPicker();
     static void ClockFacePicker();
     static void messageResponseMenu();
+    static void messageViewModeMenu();
+    static void replyMenu();
+    static void deleteMessagesMenu();
     static void homeBaseMenu();
     static void textMessageBaseMenu();
     static void systemBaseMenu();
@@ -91,6 +104,8 @@ class menuHandler
     static void FrameToggles_menu();
     static void DisplayUnits_menu();
     static void textMessageMenu();
+    static void envTelemetryMenu();
+    static void envTelemetrySourceMenu();
 
   private:
     static void saveUIConfig();
